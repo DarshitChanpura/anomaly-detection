@@ -1476,20 +1476,30 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
         assertNotNull("the latest historical task is returned", historicalTask);
         assertEquals(secondTaskId, historicalTask.get("task_id"));
 
-        // The delete results API deletes by query, as the plugin, on the default result indices
-        Response deleteResults = TestHelpers
-            .makeRequest(
-                aliceClient,
-                "DELETE",
-                TestHelpers.AD_BASE_RESULT_URI,
-                ImmutableMap.of(),
-                TestHelpers.toHttpEntity("{\"query\":{\"term\":{\"detector_id\":\"" + detectorId + "\"}}}"),
-                null
-            );
-        assertEquals(RestStatus.OK, TestHelpers.restStatus(deleteResults));
+        // The delete results API deletes by query, as the plugin, on the default result indices. Its request names those
+        // system indices, so with the system index permission on, the caller also needs system:admin/system_index.
+        if (!isSystemIndexPermissionEnabled()) {
+            Response deleteResults = TestHelpers
+                .makeRequest(
+                    aliceClient,
+                    "DELETE",
+                    TestHelpers.AD_BASE_RESULT_URI,
+                    ImmutableMap.of(),
+                    TestHelpers.toHttpEntity("{\"query\":{\"term\":{\"detector_id\":\"" + detectorId + "\"}}}"),
+                    null
+                );
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(deleteResults));
+        }
 
-        Response delete = deleteAnomalyDetector(detectorId, aliceClient);
-        assertEquals(RestStatus.OK, TestHelpers.restStatus(delete));
+        // The task delete by query fails if it runs while the ended run still writes its task document, so it is retried
+        assertBusy(() -> {
+            try {
+                assertEquals(RestStatus.OK, TestHelpers.restStatus(deleteAnomalyDetector(detectorId, aliceClient)));
+            } catch (ResponseException e) {
+                assertTrue("only the task delete is retried: " + e.getMessage(), e.getMessage().contains("Failed to delete all tasks"));
+                throw new AssertionError("the task delete failed, retrying", e);
+            }
+        }, 30, TimeUnit.SECONDS);
         ResponseException missing = expectThrows(ResponseException.class, () -> getConfig(detectorId, aliceClient));
         RestStatus expected = isResourceSharingFeatureEnabled() ? RestStatus.FORBIDDEN : RestStatus.NOT_FOUND;
         assertEquals(expected.getStatus(), missing.getResponse().getStatusLine().getStatusCode());

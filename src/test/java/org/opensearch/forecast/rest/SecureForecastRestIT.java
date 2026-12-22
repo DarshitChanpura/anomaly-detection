@@ -1632,6 +1632,7 @@ public class SecureForecastRestIT extends AbstractForecastSyntheticDataTest {
     }
 
     public void testResourceSharing() throws IOException {
+        assumeUserRequestsOnSystemIndicesAllowed();
         if (!isResourceSharingFeatureEnabled()) {
             return;
         }

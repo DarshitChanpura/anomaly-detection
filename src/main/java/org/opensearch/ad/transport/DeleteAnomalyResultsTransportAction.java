@@ -21,7 +21,6 @@ import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.cluster.service.ClusterService;
@@ -101,7 +100,7 @@ public class DeleteAnomalyResultsTransportAction extends HandledTransportAction<
             try {
                 // Security is enabled and resource sharing access control is enabled
                 if (shouldUseResourceAuthz) {
-                    addAccessibleConfigsFilterAndDelete(request.getSearchRequest(), listener);
+                    addAccessibleConfigsFilterAndDelete(request, listener);
                     return;
                 }
                 // Security is enabled and backend role filter is enabled
@@ -115,10 +114,10 @@ public class DeleteAnomalyResultsTransportAction extends HandledTransportAction<
         }
     }
 
-    private void addAccessibleConfigsFilterAndDelete(SearchRequest request, ActionListener<BulkByScrollResponse> listener) {
+    private void addAccessibleConfigsFilterAndDelete(DeleteByQueryRequest request, ActionListener<BulkByScrollResponse> listener) {
         logger.debug("Filtering result by accessible resources");
         ResourceSharingClient resourceSharingClient = ResourceSharingClientAccessor.getInstance().getResourceSharingClient();
-        SearchSourceBuilder searchSourceBuilder = request.source();
+        SearchSourceBuilder searchSourceBuilder = request.getSearchRequest().source();
         resourceSharingClient.getAccessibleResourceIds(AD_RESOURCE_TYPE, ActionListener.wrap(configIds -> {
             searchSourceBuilder.query(mergeWithAccessFilter(searchSourceBuilder.query(), configIds));
             pluginClient.execute(DeleteByQueryAction.INSTANCE, request, listener);
