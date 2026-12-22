@@ -48,6 +48,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.plugins.PluginInfo;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.cluster.ADDataMigrator;
 import org.opensearch.timeseries.cluster.HashRing;
 import org.opensearch.timeseries.constant.CommonName;
@@ -117,7 +118,17 @@ public class HashRingTests extends ADUnitTestCase {
             return res;
         }).when(modelManager).getAllModelIds();
 
-        hashRing = spy(new HashRing(nodeFilter, clock, settings, client, clusterService, dataMigrator, modelManager));
+        hashRing = spy(
+            new HashRing(
+                nodeFilter,
+                clock,
+                settings,
+                TestHelpers.delegatingPluginClient(client),
+                clusterService,
+                dataMigrator,
+                modelManager
+            )
+        );
     }
 
     public void testGetOwningNodeWithEmptyResult() throws UnknownHostException {

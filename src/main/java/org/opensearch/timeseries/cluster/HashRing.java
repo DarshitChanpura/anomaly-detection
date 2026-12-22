@@ -52,8 +52,8 @@ import org.opensearch.timeseries.common.exception.TimeSeriesException;
 import org.opensearch.timeseries.constant.CommonName;
 import org.opensearch.timeseries.ml.SingleStreamModelIdMapper;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
+import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.client.AdminClient;
-import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.ClusterAdminClient;
 
 import com.google.common.collect.Sets;
@@ -96,14 +96,15 @@ public class HashRing {
     private final ClusterService clusterService;
     private final ADDataMigrator dataMigrator;
     private final Clock clock;
-    private final Client client;
+    // The ring is plugin state, so it reads node info as the plugin, not as the request that happens to trigger a rebuild
+    private final PluginClient pluginClient;
     private final ADModelManager modelManager;
 
     public HashRing(
         DiscoveryNodeFilterer nodeFilter,
         Clock clock,
         Settings settings,
-        Client client,
+        PluginClient pluginClient,
         ClusterService clusterService,
         ADDataMigrator dataMigrator,
         ADModelManager modelManager
@@ -115,7 +116,7 @@ public class HashRing {
         clusterService.getClusterSettings().addSettingsUpdateConsumer(AD_COOLDOWN_MINUTES, it -> coolDownPeriodForRealtimeAD = it);
 
         this.lastUpdateForRealtimeAD = 0;
-        this.client = client;
+        this.pluginClient = pluginClient;
         this.clusterService = clusterService;
         this.dataMigrator = dataMigrator;
         this.nodeVersions = new ConcurrentHashMap<>();
@@ -252,7 +253,7 @@ public class HashRing {
             nodesInfoRequest.nodesIds(allAddedNodes.toArray(new String[0]));
             nodesInfoRequest.clear().addMetric(NodesInfoRequest.Metric.PLUGINS.metricName());
 
-            AdminClient admin = client.admin();
+            AdminClient admin = pluginClient.admin();
             ClusterAdminClient cluster = admin.cluster();
             cluster.nodesInfo(nodesInfoRequest, ActionListener.wrap(r -> {
                 Map<String, NodeInfo> nodesMap = r.getNodesMap();

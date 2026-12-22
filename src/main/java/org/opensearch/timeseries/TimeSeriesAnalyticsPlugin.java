@@ -795,7 +795,7 @@ public class TimeSeriesAnalyticsPlugin extends Plugin
         );
 
         ADDataMigrator adDataMigrator = new ADDataMigrator(client, clusterService, xContentRegistry, anomalyDetectionIndices);
-        HashRing hashRing = new HashRing(nodeFilter, getClock(), settings, client, clusterService, adDataMigrator, adModelManager);
+        HashRing hashRing = new HashRing(nodeFilter, getClock(), settings, pluginClient, clusterService, adDataMigrator, adModelManager);
         ADTaskProfileRunner adTaskProfileRunner = new ADTaskProfileRunner(hashRing, client);
         ADTaskCacheManager adTaskCacheManager = new ADTaskCacheManager(settings, clusterService, adMemoryTracker);
 

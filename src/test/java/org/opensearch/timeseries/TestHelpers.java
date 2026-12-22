@@ -60,6 +60,9 @@ import org.opensearch.Version;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
+import org.opensearch.action.admin.cluster.node.info.NodesInfoAction;
+import org.opensearch.action.admin.cluster.node.info.NodesInfoRequest;
+import org.opensearch.action.admin.cluster.node.info.NodesInfoResponse;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.mapping.get.GetFieldMappingsResponse;
@@ -203,7 +206,7 @@ public class TestHelpers {
 
     /**
      * A plugin client, backed by core's NoopPluginSubject, that hands each request to the matching method of the
-     * given client (get, multiGet, search, delete, index, update, else execute). Stubs and verifications written
+     * given client (get, multiGet, search, delete, index, update, nodesInfo, else execute). Stubs and verifications written
      * against those methods of a mock client then also cover the calls sent through the plugin client.
      *
      * @param client the client, usually a mock, that receives the calls
@@ -236,6 +239,8 @@ public class TestHelpers {
                     client.index((IndexRequest) request, (ActionListener<IndexResponse>) listener);
                 } else if (action == UpdateAction.INSTANCE) {
                     client.update((UpdateRequest) request, (ActionListener<UpdateResponse>) listener);
+                } else if (action == NodesInfoAction.INSTANCE) {
+                    client.admin().cluster().nodesInfo((NodesInfoRequest) request, (ActionListener<NodesInfoResponse>) listener);
                 } else {
                     client.execute(action, request, listener);
                 }

@@ -49,7 +49,11 @@ public class SecurityClientUtilTests extends OpenSearchTestCase {
             .setUser(new User("owner", List.of(), List.of(OWNER_ROLE), List.of()))
             .build();
         NodeStateManager nodeStateManager = mock(NodeStateManager.class);
+        AtomicReference<String> userAtConfigRead = new AtomicReference<>("not read");
+        AtomicReference<String> rolesAtConfigRead = new AtomicReference<>("not read");
         doAnswer(invocation -> {
+            userAtConfigRead.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT));
+            rolesAtConfigRead.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
             ActionListener<Optional<AnomalyDetector>> listener = invocation.getArgument(3);
             listener.onResponse(Optional.of(detector));
             return null;
@@ -78,6 +82,9 @@ public class SecurityClientUtilTests extends OpenSearchTestCase {
                 )
         );
 
+        // The config read that finds the owner runs with no user and no roles, as it did in the handler's stashed context
+        assertNull("the caller's user is not on the thread for the config read", userAtConfigRead.get());
+        assertNull("no roles are injected yet for the config read", rolesAtConfigRead.get());
         assertNotNull("the owner's roles are injected for the dispatch", rolesAtDispatch.get());
         assertTrue(rolesAtDispatch.get(), rolesAtDispatch.get().contains(OWNER_ROLE));
         assertNull("the caller's user is not on the thread for the dispatch", userAtDispatch.get());

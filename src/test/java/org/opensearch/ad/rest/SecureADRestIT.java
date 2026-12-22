@@ -1412,6 +1412,65 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
         }
     }
 
+    /**
+     * A user with only read access reads the full profile of a detector after a historical run and while its real time job
+     * runs. The profile reads the task and runs the task profile action on the data nodes, which the read role does not grant.
+     */
+    public void testReadOnlyUserReadsProfileOfHistoricalAndRealtimeRuns() throws Exception {
+        AnomalyDetector aliceDetector = createRandomAnomalyDetector(false, false, aliceClient);
+        String detectorId = aliceDetector.getId();
+        if (isResourceSharingFeatureEnabled()) {
+            Response share = shareConfig(
+                aliceClient,
+                Map.of(),
+                shareWithUserPayload(detectorId, ADCommonName.AD_RESOURCE_TYPE, READ_ONLY_AG, oceanUser)
+            );
+            assertEquals(RestStatus.OK.getStatus(), share.getStatusLine().getStatusCode());
+            waitForSharingVisibility(detectorId, oceanClient);
+        }
+
+        Instant now = Instant.now();
+        try {
+            Response historical = startAnomalyDetector(detectorId, new DateRange(now.minus(10, ChronoUnit.DAYS), now), aliceClient);
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(historical));
+            Map<String, Object> historicalProfile = waitForProfileField(detectorId, "ad_task", oceanClient);
+            assertNotNull("the profile has the historical task: " + historicalProfile, historicalProfile.get("ad_task"));
+
+            Response realtime = startAnomalyDetector(detectorId, null, aliceClient);
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(realtime));
+            Response profile = getDetectorProfile(detectorId, true, "", oceanClient);
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
+            Map<String, Object> realtimeProfile = entityAsMap(profile);
+            assertNotNull("the profile has a state: " + realtimeProfile, realtimeProfile.get("state"));
+            assertNotNull("the profile still has the historical task: " + realtimeProfile, realtimeProfile.get("ad_task"));
+        } finally {
+            stopIfRunning(detectorId, true);
+            stopIfRunning(detectorId, false);
+        }
+    }
+
+    // Cleanup only: a stop answers 400 when the run has already finished
+    private void stopIfRunning(String detectorId, boolean realtime) {
+        try {
+            stopAnomalyDetector(detectorId, aliceClient, realtime);
+        } catch (IOException e) {
+            logger.info("Detector " + detectorId + " was not running, realtime: " + realtime, e);
+        }
+    }
+
+    private Map<String, Object> waitForProfileField(String detectorId, String field, RestClient client) throws Exception {
+        Map<String, Object> profile = Map.of();
+        for (int attempt = 0; attempt < 20 && !profile.containsKey(field); attempt++) {
+            if (attempt > 0) {
+                Thread.sleep(500);
+            }
+            Response response = getDetectorProfile(detectorId, true, "", client);
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(response));
+            profile = entityAsMap(response);
+        }
+        return profile;
+    }
+
     public void testDeleteDetector() throws IOException {
         // User Alice has AD full access, should be able to create a detector
         AnomalyDetector aliceDetector = createRandomAnomalyDetector(false, false, aliceClient);

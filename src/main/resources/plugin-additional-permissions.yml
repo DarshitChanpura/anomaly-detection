@@ -3,6 +3,8 @@ cluster_permissions:
   - "indices:data/write/index*"
   - "cluster:admin/opendistro/ad*"
   - "cluster:admin/plugin/forecast*"
+  # The version hash ring reads the plugin version of each node
+  - "cluster:monitor/nodes/info"
 index_permissions:
   - index_patterns:
       - ".opendistro-anomaly-detectors"
@@ -27,3 +29,12 @@ index_permissions:
     allowed_actions:
       - "indices:data/write/delete*"
       - "indices:data/write/bulk*"
+  # Getting a config reads the config and its job with one multi get. Security checks a multi get as a cluster action, so
+  # when plugins.security.system_indices.permission.enabled is true it needs this explicit grant on the plugin's own
+  # system indices.
+  - index_patterns:
+      - ".opendistro-anomaly-detectors"
+      - ".opensearch-forecasters"
+      - ".opendistro-anomaly-detector-jobs"
+    allowed_actions:
+      - "system:admin/system_index"

@@ -12,8 +12,11 @@
 package org.opensearch.timeseries;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.security.Principal;
@@ -21,20 +24,31 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.commons.pool2.impl.GenericObjectPool;
+import org.mockito.stubbing.Answer;
+import org.opensearch.Version;
+import org.opensearch.action.admin.cluster.node.info.NodesInfoAction;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.ad.ADUnitTestCase;
+import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.commons.ConfigConstants;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.env.Environment;
 import org.opensearch.identity.PluginSubject;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.timeseries.cluster.HashRing;
 import org.opensearch.timeseries.util.PluginClient;
+import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.ClusterAdminClient;
 
 import io.protostuff.LinkedBuffer;
 
@@ -90,7 +104,66 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
             .map(PluginClient.class::cast)
             .findFirst()
             .orElseThrow();
-        plugin.assignSubject(new PluginSubject() {
+        plugin.assignSubject(markingSubject(threadContext));
+
+        pluginClient.execute(SearchAction.INSTANCE, new SearchRequest(), ActionListener.wrap(r -> {}, e -> {}));
+        assertEquals("time-series-plugin", subjectSeenByAction.get());
+    }
+
+    /**
+     * The hash ring reads node info as the plugin, so a rebuild that a user request triggers does not need the user to hold
+     * the node info permission.
+     */
+    public void testHashRingReadsNodeInfoAsThePlugin() {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
+        Client client = mock(Client.class);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        when(client.threadPool()).thenReturn(threadPool);
+        AtomicReference<String> subjectAtNodesInfo = new AtomicReference<>();
+        AtomicReference<String> callerAtNodesInfo = new AtomicReference<>();
+        Answer<Void> recordNodesInfo = invocation -> {
+            subjectAtNodesInfo.set(threadContext.getTransient("subject"));
+            callerAtNodesInfo.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT));
+            return null;
+        };
+        // Node info sent as the plugin arrives here
+        doAnswer(recordNodesInfo).when(client).execute(eq(NodesInfoAction.INSTANCE), any(), any());
+        // Node info sent on the node client arrives here
+        AdminClient adminClient = mock(AdminClient.class);
+        ClusterAdminClient clusterAdminClient = mock(ClusterAdminClient.class);
+        when(client.admin()).thenReturn(adminClient);
+        when(adminClient.cluster()).thenReturn(clusterAdminClient);
+        doAnswer(recordNodesInfo).when(clusterAdminClient).nodesInfo(any(), any());
+
+        DiscoveryNode localNode = new DiscoveryNode("local", buildNewFakeTransportAddress(), Version.CURRENT);
+        ClusterService clusterService = spy(clusterService());
+        doReturn(localNode).when(clusterService).localNode();
+        doReturn(ClusterState.builder(ClusterName.DEFAULT).nodes(DiscoveryNodes.builder().add(localNode).localNodeId("local")).build())
+            .when(clusterService)
+            .state();
+
+        HashRing hashRing = plugin
+            .createComponents(client, clusterService, null, null, null, null, environment(), null, null, null, null)
+            .stream()
+            .filter(HashRing.class::isInstance)
+            .map(HashRing.class::cast)
+            .findFirst()
+            .orElseThrow();
+        plugin.assignSubject(markingSubject(threadContext));
+
+        // A user request, such as a profile read, can be the call that finds the ring missing a node
+        threadContext.putTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT, "reader||anomaly_read_access");
+        hashRing.buildCircles(ActionListener.wrap(r -> {}, e -> fail("the ring build failed before it read node info: " + e)));
+
+        assertEquals("node info is read as the plugin", "time-series-plugin", subjectAtNodesInfo.get());
+        assertNull("node info is not read as the caller", callerAtNodesInfo.get());
+    }
+
+    /** A plugin subject that marks the thread context while it runs, so a test can see which identity ran an action. */
+    private static PluginSubject markingSubject(ThreadContext threadContext) {
+        return new PluginSubject() {
             @Override
             public Principal getPrincipal() {
                 return () -> "time-series-plugin";
@@ -103,10 +176,7 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
                     r.run();
                 }
             }
-        });
-
-        pluginClient.execute(SearchAction.INSTANCE, new SearchRequest(), ActionListener.wrap(r -> {}, e -> {}));
-        assertEquals("time-series-plugin", subjectSeenByAction.get());
+        };
     }
 
     private Environment environment() {
