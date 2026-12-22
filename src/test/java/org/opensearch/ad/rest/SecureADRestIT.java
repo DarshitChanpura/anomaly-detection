@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
@@ -582,6 +583,7 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
     }
 
     public void testSearchDetector() throws IOException {
+        assumeUserRequestsOnSystemIndicesAllowed();
         // User Alice has AD full access, should be able to create a detector
         AnomalyDetector aliceDetector = createRandomAnomalyDetector(false, false, aliceClient);
 
@@ -1414,11 +1416,11 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
 
     /**
      * A user with only read access reads the full profile of a detector after a historical run and while its real time job
-     * runs. The profile reads the task and runs the task profile action on the data nodes, which the read role does not grant.
+     * runs. The profile reads the latest task and runs the task profile action on the data nodes, which the read role does
+     * not grant.
      */
     public void testReadOnlyUserReadsProfileOfHistoricalAndRealtimeRuns() throws Exception {
-        AnomalyDetector aliceDetector = createRandomAnomalyDetector(false, false, aliceClient);
-        String detectorId = aliceDetector.getId();
+        String detectorId = createSingleStreamDetectorWithData(aliceClient);
         if (isResourceSharingFeatureEnabled()) {
             Response share = shareConfig(
                 aliceClient,
@@ -1429,46 +1431,160 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
             waitForSharingVisibility(detectorId, oceanClient);
         }
 
-        Instant now = Instant.now();
         try {
-            Response historical = startAnomalyDetector(detectorId, new DateRange(now.minus(10, ChronoUnit.DAYS), now), aliceClient);
-            assertEquals(RestStatus.OK, TestHelpers.restStatus(historical));
-            Map<String, Object> historicalProfile = waitForProfileField(detectorId, "ad_task", oceanClient);
-            assertNotNull("the profile has the historical task: " + historicalProfile, historicalProfile.get("ad_task"));
+            String taskId = startHistorical(detectorId);
+            assertBusy(() -> {
+                Map<String, Object> task = historicalTaskInProfile(detectorId, oceanClient);
+                assertEquals("the profile has the latest historical task: " + task, taskId, task.get("task_id"));
+                assertEquals("HISTORICAL_SINGLE_ENTITY", task.get("task_type"));
+                assertEquals(detectorId, task.get("detector_id"));
+            }, 30, TimeUnit.SECONDS);
 
             Response realtime = startAnomalyDetector(detectorId, null, aliceClient);
             assertEquals(RestStatus.OK, TestHelpers.restStatus(realtime));
-            Response profile = getDetectorProfile(detectorId, true, "", oceanClient);
-            assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
-            Map<String, Object> realtimeProfile = entityAsMap(profile);
-            assertNotNull("the profile has a state: " + realtimeProfile, realtimeProfile.get("state"));
-            assertNotNull("the profile still has the historical task: " + realtimeProfile, realtimeProfile.get("ad_task"));
+            assertBusy(() -> {
+                Response profile = getDetectorProfile(detectorId, true, "", oceanClient);
+                assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
+                Map<String, Object> body = entityAsMap(profile);
+                assertTrue("the real time job runs: " + body, Set.of("INIT", "RUNNING").contains(body.get("state")));
+                assertNotNull("the profile still has the historical task: " + body, body.get("ad_task"));
+            }, 60, TimeUnit.SECONDS);
         } finally {
             stopIfRunning(detectorId, true);
             stopIfRunning(detectorId, false);
         }
     }
 
-    // Cleanup only: a stop answers 400 when the run has already finished
-    private void stopIfRunning(String detectorId, boolean realtime) {
-        try {
-            stopAnomalyDetector(detectorId, aliceClient, realtime);
-        } catch (IOException e) {
-            logger.info("Detector " + detectorId + " was not running, realtime: " + realtime, e);
-        }
+    /**
+     * The owner starts a second historical run after the first ends, reads the detector with its tasks, deletes its results,
+     * and deletes it. The deletes remove the result and task documents of the detector by query.
+     */
+    @SuppressWarnings("unchecked")
+    public void testOwnerRerunsHistoricalAndDeletesDetectorWithTasks() throws Exception {
+        String detectorId = createSingleStreamDetectorWithData(aliceClient);
+
+        String firstTaskId = startHistorical(detectorId);
+        waitForHistoricalToEnd(detectorId, firstTaskId);
+        String secondTaskId = startHistorical(detectorId);
+        assertNotEquals(firstTaskId, secondTaskId);
+        waitForHistoricalToEnd(detectorId, secondTaskId);
+
+        Response withTasks = TestHelpers
+            .makeRequest(aliceClient, "GET", TestHelpers.AD_BASE_DETECTORS_URI + "/" + detectorId + "?task=true", null, "", null);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(withTasks));
+        Map<String, Object> historicalTask = (Map<String, Object>) entityAsMap(withTasks).get("historical_analysis_task");
+        assertNotNull("the latest historical task is returned", historicalTask);
+        assertEquals(secondTaskId, historicalTask.get("task_id"));
+
+        // The delete results API deletes by query, as the plugin, on the default result indices
+        Response deleteResults = TestHelpers
+            .makeRequest(
+                aliceClient,
+                "DELETE",
+                TestHelpers.AD_BASE_RESULT_URI,
+                ImmutableMap.of(),
+                TestHelpers.toHttpEntity("{\"query\":{\"term\":{\"detector_id\":\"" + detectorId + "\"}}}"),
+                null
+            );
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(deleteResults));
+
+        Response delete = deleteAnomalyDetector(detectorId, aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(delete));
+        ResponseException missing = expectThrows(ResponseException.class, () -> getConfig(detectorId, aliceClient));
+        RestStatus expected = isResourceSharingFeatureEnabled() ? RestStatus.FORBIDDEN : RestStatus.NOT_FOUND;
+        assertEquals(expected.getStatus(), missing.getResponse().getStatusLine().getStatusCode());
     }
 
-    private Map<String, Object> waitForProfileField(String detectorId, String field, RestClient client) throws Exception {
-        Map<String, Object> profile = Map.of();
-        for (int attempt = 0; attempt < 20 && !profile.containsKey(field); attempt++) {
-            if (attempt > 0) {
-                Thread.sleep(500);
-            }
-            Response response = getDetectorProfile(detectorId, true, "", client);
-            assertEquals(RestStatus.OK, TestHelpers.restStatus(response));
-            profile = entityAsMap(response);
+    /** Creates a single stream detector, owned by the given user, on a new index with 300 minutes of data. */
+    private String createSingleStreamDetectorWithData(RestClient owner) throws IOException {
+        String index = "secure-single-stream-" + System.nanoTime();
+        TestHelpers
+            .makeRequest(
+                client(),
+                "PUT",
+                "/" + index,
+                ImmutableMap.of(),
+                TestHelpers
+                    .toHttpEntity("{\"mappings\":{\"properties\":{\"timestamp\":{\"type\":\"date\"},\"value\":{\"type\":\"double\"}}}}"),
+                null
+            );
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MINUTES);
+        StringBuilder bulk = new StringBuilder();
+        for (int i = 0; i < 300; i++) {
+            bulk.append("{\"index\":{}}\n");
+            bulk
+                .append(
+                    String.format(Locale.ROOT, "{\"timestamp\":%d,\"value\":%d}%n", now.minus(i, ChronoUnit.MINUTES).toEpochMilli(), i % 7)
+                );
         }
-        return profile;
+        TestHelpers
+            .makeRequest(
+                client(),
+                "POST",
+                "/" + index + "/_bulk",
+                ImmutableMap.of("refresh", "true"),
+                TestHelpers.toHttpEntity(bulk.toString()),
+                null
+            );
+        String detectorJson = String
+            .format(
+                Locale.ROOT,
+                "{\"name\":\"single-stream-%d\",\"time_field\":\"timestamp\",\"indices\":[\"%s\"],"
+                    + "\"feature_attributes\":[{\"feature_name\":\"total\",\"feature_enabled\":true,"
+                    + "\"aggregation_query\":{\"total\":{\"sum\":{\"field\":\"value\"}}}}],"
+                    + "\"detection_interval\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}},"
+                    + "\"window_delay\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}}}",
+                System.nanoTime(),
+                index
+            );
+        Response created = TestHelpers
+            .makeRequest(owner, "POST", TestHelpers.AD_BASE_DETECTORS_URI, ImmutableMap.of(), TestHelpers.toHttpEntity(detectorJson), null);
+        String detectorId = (String) entityAsMap(created).get("_id");
+        if (isResourceSharingFeatureEnabled()) {
+            waitForSharingVisibility(detectorId, owner);
+        }
+        return detectorId;
+    }
+
+    /** Starts a historical run over the last day as the owner and returns its task id. */
+    private String startHistorical(String detectorId) throws IOException {
+        Instant now = Instant.now();
+        Response response = startAnomalyDetector(detectorId, new DateRange(now.minus(1, ChronoUnit.DAYS), now), aliceClient);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(response));
+        String taskId = (String) entityAsMap(response).get("_id");
+        assertNotNull("the start returns the task id", taskId);
+        return taskId;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> historicalTaskInProfile(String detectorId, RestClient client) throws IOException {
+        Response profile = getDetectorProfile(detectorId, true, "", client);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
+        Map<String, Object> body = entityAsMap(profile);
+        Map<String, Object> adTask = (Map<String, Object>) body.get("ad_task");
+        assertNotNull("the profile has a task: " + body, adTask);
+        Map<String, Object> task = (Map<String, Object>) adTask.get("ad_task");
+        assertNotNull("the task profile has the task: " + adTask, task);
+        return task;
+    }
+
+    private void waitForHistoricalToEnd(String detectorId, String taskId) throws Exception {
+        assertBusy(() -> {
+            Map<String, Object> task = historicalTaskInProfile(detectorId, aliceClient);
+            assertEquals(taskId, task.get("task_id"));
+            assertTrue("the historical run ended: " + task, Set.of("FINISHED", "FAILED", "STOPPED").contains(task.get("state")));
+        }, 120, TimeUnit.SECONDS);
+    }
+
+    // Cleanup only: a stop answers 400 when the run has already ended
+    private void stopIfRunning(String detectorId, boolean realtime) throws IOException {
+        try {
+            stopAnomalyDetector(detectorId, aliceClient, realtime);
+        } catch (ResponseException e) {
+            if (e.getResponse().getStatusLine().getStatusCode() != RestStatus.BAD_REQUEST.getStatus()) {
+                throw e;
+            }
+        }
     }
 
     public void testDeleteDetector() throws IOException {
@@ -1512,6 +1628,7 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
     }
 
     public void testInsightsApisUseSystemContextForJobIndex() throws IOException {
+        assumeUserRequestsOnSystemIndicesAllowed();
         // Use a non-admin user with AD full access (alice) to exercise Insights APIs end-to-end under security
         String startPath = "/_plugins/_anomaly_detection/insights/_start";
         String statusPath = "/_plugins/_anomaly_detection/insights/_status";

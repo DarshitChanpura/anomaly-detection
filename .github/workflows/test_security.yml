@@ -26,6 +26,11 @@ jobs:
       matrix:
         # empty string = disabled, flag = enabled
         resource_sharing_flag: ["", "-Dresource_sharing.enabled=true"]
+        system_index_permission_flag: [""]
+        include:
+          # Checks the plugin's system index grants when security requires system:admin/system_index
+          - resource_sharing_flag: ""
+            system_index_permission_flag: "-Dsystem_indices.permission.enabled=true"
 
     steps:
       - name: Run start commands
@@ -47,11 +52,12 @@ jobs:
             -Dsecurity=true \
             -Dhttps=true \
             ${{ matrix.resource_sharing_flag }} \
+            ${{ matrix.system_index_permission_flag }} \
             --tests '*IT'"
 
       - name: Upload failed logs
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: logs-${{ matrix.resource_sharing_flag != '' && 'resource-sharing' || 'no-resource-sharing' }}
+          name: logs-${{ matrix.resource_sharing_flag != '' && 'resource-sharing' || 'no-resource-sharing' }}${{ matrix.system_index_permission_flag != '' && '-system-index-permission' || '' }}
           path: build/testclusters/integTest-*/logs/*

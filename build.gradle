@@ -387,6 +387,7 @@ integTest {
     systemProperty "user", System.getProperty("user")
     systemProperty "password", System.getProperty("password")
     systemProperty "resource_sharing.enabled", System.getProperty("resource_sharing.enabled")
+    systemProperty "system_indices.permission.enabled", System.getProperty("system_indices.permission.enabled")
 
     // cross-cluster tests need a remote cluster; integTestCrossCluster runs them
     filter {

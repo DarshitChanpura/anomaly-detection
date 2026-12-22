@@ -653,6 +653,7 @@ public class SecureForecastRestIT extends AbstractForecastSyntheticDataTest {
     }
 
     public void testAuthApi() throws IOException, InterruptedException {
+        assumeUserRequestsOnSystemIndicesAllowed();
         // case 0: read access user cannot create forecaster
         Exception exception = expectThrows(
             IOException.class,
@@ -1418,6 +1419,7 @@ public class SecureForecastRestIT extends AbstractForecastSyntheticDataTest {
     }
 
     public void testFilterBy() throws IOException {
+        assumeUserRequestsOnSystemIndicesAllowed();
         // filter-by should only be test when resource-sharing feature is disabled
         if (isResourceSharingFeatureEnabled()) {
             return;
@@ -2066,6 +2068,7 @@ public class SecureForecastRestIT extends AbstractForecastSyntheticDataTest {
     }
 
     public void testSystemIndex() throws IOException, InterruptedException {
+        assumeUserRequestsOnSystemIndicesAllowed();
         List<SearchHit> hits = createStartWaitResult(fullClient);
         assertTrue(hits.size() > 0);
 

@@ -6,14 +6,17 @@
 package org.opensearch.timeseries;
 
 import java.io.InputStream;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.indices.SystemIndexDescriptor;
 import org.opensearch.test.OpenSearchTestCase;
 
-/** Checks the grants in plugin-additional-permissions.yml that the delete config action needs. */
+/** Checks the grants in plugin-additional-permissions.yml that the plugin subject needs. */
 public class PluginAdditionalPermissionsTests extends OpenSearchTestCase {
 
     @SuppressWarnings("unchecked")
@@ -30,6 +33,32 @@ public class PluginAdditionalPermissionsTests extends OpenSearchTestCase {
         try (InputStream in = getClass().getClassLoader().getResourceAsStream("plugin-additional-permissions.yml")) {
             assertNotNull("the permissions file is packaged", in);
             return XContentHelper.convertToMap(XContentType.YAML.xContent(), in, true);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testTheHashRingCanReadNodeInfo() throws Exception {
+        List<String> clusterPermissions = (List<String>) permissions().get("cluster_permissions");
+        assertTrue("node info is granted: " + clusterPermissions, clusterPermissions.contains("cluster:monitor/nodes/info"));
+    }
+
+    /**
+     * With plugins.security.system_indices.permission.enabled, a cluster level action on a system index, such as a multi
+     * get, needs system:admin/system_index even for the plugin that registered the index.
+     */
+    @SuppressWarnings("unchecked")
+    public void testEveryRegisteredSystemIndexGrantsTheSystemIndexPermission() throws Exception {
+        List<Map<String, Object>> indexPermissions = (List<Map<String, Object>>) permissions().get("index_permissions");
+        try (TimeSeriesAnalyticsPlugin plugin = new TimeSeriesAnalyticsPlugin()) {
+            Collection<SystemIndexDescriptor> descriptors = plugin.getSystemIndexDescriptors(Settings.EMPTY);
+            assertFalse(descriptors.isEmpty());
+            for (SystemIndexDescriptor descriptor : descriptors) {
+                List<String> actions = actionsFor(indexPermissions, descriptor.getIndexPattern());
+                assertTrue(
+                    descriptor.getIndexPattern() + " grants system:admin/system_index: " + actions,
+                    actions.contains("system:admin/system_index")
+                );
+            }
         }
     }
 

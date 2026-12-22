@@ -33,6 +33,8 @@ import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.node.info.NodeInfo;
 import org.opensearch.action.admin.cluster.node.info.NodesInfoRequest;
@@ -99,7 +101,20 @@ public class HashRing {
     // The ring is plugin state, so it reads node info as the plugin, not as the request that happens to trigger a rebuild
     private final PluginClient pluginClient;
     private final ADModelManager modelManager;
+    // Message of the security plugin before it has loaded its configuration
+    private static final String SECURITY_NOT_INITIALIZED = "Security not initialized";
 
+    /**
+     * Creates the version hash ring of the time series nodes.
+     *
+     * @param nodeFilter selects the eligible data nodes
+     * @param clock time source for the real time rebuild cooldown
+     * @param settings node settings
+     * @param pluginClient reads node info as the plugin
+     * @param clusterService gives the local node
+     * @param dataMigrator migrates data after the first build
+     * @param modelManager model manager of the anomaly detection plugin
+     */
     public HashRing(
         DiscoveryNodeFilterer nodeFilter,
         Clock clock,
@@ -311,13 +326,25 @@ public class HashRing {
             }, e -> {
                 buildHashRingSemaphore.release();
                 actionListener.onFailure(e);
-                LOG.error("Fail to get node info to build hash ring", e);
+                if (isSecurityNotInitialized(e)) {
+                    // Expected at node start; a later cluster change or request builds the ring
+                    LOG.warn("Cannot get node info to build hash ring until security is initialized: {}", e.getMessage());
+                } else {
+                    LOG.error("Fail to get node info to build hash ring", e);
+                }
             }));
         } catch (Exception e) {
             LOG.error("Failed to build circles", e);
             buildHashRingSemaphore.release();
             actionListener.onFailure(e);
         }
+    }
+
+    private static boolean isSecurityNotInitialized(Exception e) {
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        return cause instanceof OpenSearchSecurityException
+            && cause.getMessage() != null
+            && cause.getMessage().contains(SECURITY_NOT_INITIALIZED);
     }
 
     private void removeNodeFromCircles(String nodeId, Version version) {
