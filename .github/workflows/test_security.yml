@@ -29,7 +29,8 @@ jobs:
         # The base legs run without the flag; the include below adds one leg with it
         system_index_permission_flag: [""]
         # On pull requests only, one more leg runs the secure ITs with plugins.security.system_indices.permission.enabled,
-        # which needs the plugin's explicit system:admin/system_index grant for its multi get, multi search and scroll
+        # which needs the plugin's explicit system:admin/system_index grant for its multi get, multi search and scroll.
+        # The other ITs search the plugin's system indices as the admin user, which this setting refuses.
         include: ${{ github.event_name == 'pull_request' && fromJSON('[{"resource_sharing_flag":"","system_index_permission_flag":"-Dsystem_indices.permission.enabled=true"}]') || fromJSON('[]') }}
 
     steps:
@@ -53,7 +54,7 @@ jobs:
             -Dhttps=true \
             ${{ matrix.resource_sharing_flag }} \
             ${{ matrix.system_index_permission_flag }} \
-            --tests '*IT'"
+            --tests '${{ matrix.system_index_permission_flag != '' && '*Secure*IT' || '*IT' }}'"
 
       - name: Upload failed logs
         if: failure()
