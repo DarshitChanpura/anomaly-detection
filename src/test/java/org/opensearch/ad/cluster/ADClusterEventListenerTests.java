@@ -16,18 +16,27 @@ import static java.util.Collections.emptySet;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.opensearch.cluster.node.DiscoveryNodeRole.BUILT_IN_ROLES;
 import static org.opensearch.test.ClusterServiceUtils.createClusterService;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.Version;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterName;
@@ -38,6 +47,7 @@ import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.gateway.GatewayService;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.timeseries.AbstractTimeSeriesTest;
 import org.opensearch.timeseries.cluster.ClusterEventListener;
 import org.opensearch.timeseries.cluster.HashRing;
@@ -198,6 +208,40 @@ public class ADClusterEventListenerTests extends AbstractTimeSeriesTest {
         listener.clusterChanged(new ClusterChangedEvent("foo", newClusterState, oldClusterState));
         assertTrue(testAppender.containsMessage(ClusterEventListener.NODE_CHANGED_MSG));
         assertTrue(testAppender.containsMessage("node removed: false, node added: true"));
+    }
+
+    /** A node info failure while security is not initialized is not logged again as an error by the listener. */
+    public void testSecurityNotInitializedIsNotLoggedAsAnError() throws Exception {
+        OpenSearchSecurityException notInitialized = new OpenSearchSecurityException("OpenSearch Security not initialized.");
+        when(hashRing.isHashRingInited()).thenReturn(false);
+        doAnswer(invocation -> {
+            ActionListener<Boolean> listener = invocation.getArgument(0);
+            listener.onFailure(notInitialized);
+            return null;
+        }).when(hashRing).buildCircles(any(ActionListener.class));
+        doAnswer(invocation -> {
+            ActionListener<Boolean> listener = invocation.getArgument(1);
+            listener.onFailure(notInitialized);
+            return null;
+        }).when(hashRing).buildCircles(any(DiscoveryNodes.Delta.class), any());
+
+        List<LogEvent> events = Collections.synchronizedList(new ArrayList<>());
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(ClusterEventListener.class))) {
+            appender.addExpectation(new MockLogAppender.LoggingExpectation() {
+                @Override
+                public void match(LogEvent event) {
+                    events.add(event.toImmutable());
+                }
+
+                @Override
+                public void assertMatched() {}
+            });
+            listener.clusterChanged(new ClusterChangedEvent("foo", newClusterState, oldClusterState));
+        }
+
+        verify(hashRing).buildCircles(any(ActionListener.class));
+        verify(hashRing).buildCircles(any(DiscoveryNodes.Delta.class), any());
+        assertTrue("no error is logged: " + events, events.stream().noneMatch(e -> e.getLevel() == Level.ERROR));
     }
 
     public void testNodeRemoved() {

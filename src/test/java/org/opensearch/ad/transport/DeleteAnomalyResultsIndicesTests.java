@@ -29,8 +29,10 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.ConfigConstants;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
-import org.opensearch.index.reindex.BulkByScrollResponse;
+import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.reindex.DeleteByQueryAction;
 import org.opensearch.index.reindex.DeleteByQueryRequest;
 import org.opensearch.security.spi.resources.client.ResourceSharingClient;
@@ -38,65 +40,21 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.resources.ResourceSharingClientAccessor;
-import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
 public class DeleteAnomalyResultsIndicesTests extends OpenSearchTestCase {
 
-    /** With resource sharing, the delete by query request, not its search request, goes to the delete by query action. */
-    @SuppressWarnings("unchecked")
-    public void testWithResourceSharingTheDeleteByQueryRequestIsSent() {
-        ResourceSharingClient resourceSharingClient = mock(ResourceSharingClient.class);
-        when(resourceSharingClient.isFeatureEnabledForType(AD_RESOURCE_TYPE)).thenReturn(true);
-        doAnswer(invocation -> {
-            ActionListener<Set<String>> accessible = invocation.getArgument(1);
-            accessible.onResponse(Set.of("detector-1"));
-            return null;
-        }).when(resourceSharingClient).getAccessibleResourceIds(eq(AD_RESOURCE_TYPE), any());
-        ResourceSharingClientAccessor.getInstance().setResourceSharingClient(resourceSharingClient);
-        try {
-            Settings settings = Settings.EMPTY;
-            ClusterService clusterService = mock(ClusterService.class);
-            when(clusterService.getClusterSettings())
-                .thenReturn(
-                    new ClusterSettings(
-                        settings,
-                        new HashSet<>(Collections.singletonList(AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES))
-                    )
-                );
-            ThreadContext threadContext = new ThreadContext(settings);
-            threadContext.putTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT, "alice|odfe|anomaly_full_access");
-            ThreadPool threadPool = mock(ThreadPool.class);
-            when(threadPool.getThreadContext()).thenReturn(threadContext);
-            Client client = mock(Client.class);
-            when(client.threadPool()).thenReturn(threadPool);
-            Client pluginDelegate = mock(Client.class);
-            when(pluginDelegate.threadPool()).thenReturn(threadPool);
+    private Client pluginDelegate;
 
-            DeleteAnomalyResultsTransportAction action = new DeleteAnomalyResultsTransportAction(
-                mock(TransportService.class),
-                mock(ActionFilters.class),
-                settings,
-                clusterService,
-                client,
-                TestHelpers.delegatingPluginClient(pluginDelegate)
-            );
-            DeleteByQueryRequest request = new DeleteByQueryRequest(ALL_AD_RESULTS_INDEX_PATTERN)
-                .setQuery(QueryBuilders.termQuery("detector_id", "detector-1"));
-            action.delete(request, mock(ActionListener.class));
-
-            ArgumentCaptor<ActionRequest> sent = ArgumentCaptor.forClass(ActionRequest.class);
-            verify(pluginDelegate).execute(eq(DeleteByQueryAction.INSTANCE), sent.capture(), any());
-            assertTrue("the delete by query request is sent: " + sent.getValue(), sent.getValue() instanceof DeleteByQueryRequest);
-            String query = ((DeleteByQueryRequest) sent.getValue()).getSearchRequest().source().query().toString();
-            assertTrue("the accessible detectors filter the delete: " + query, query.contains("detector-1"));
-        } finally {
-            ResourceSharingClientAccessor.getInstance().setResourceSharingClient(null);
-        }
+    @Override
+    public void tearDown() throws Exception {
+        ResourceSharingClientAccessor.getInstance().setResourceSharingClient(null);
+        super.tearDown();
     }
 
-    public void testTheDeleteReachesOnlyTheDefaultAnomalyResultIndices() {
+    /** Builds the action with a plugin client whose calls reach {@link #pluginDelegate}. */
+    private DeleteAnomalyResultsTransportAction newAction(ThreadContext threadContext) {
         Settings settings = Settings.EMPTY;
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings())
@@ -104,29 +62,70 @@ public class DeleteAnomalyResultsIndicesTests extends OpenSearchTestCase {
                 new ClusterSettings(settings, new HashSet<>(Collections.singletonList(AnomalyDetectorSettings.AD_FILTER_BY_BACKEND_ROLES)))
             );
         ThreadPool threadPool = mock(ThreadPool.class);
-        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(settings));
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
         Client client = mock(Client.class);
         when(client.threadPool()).thenReturn(threadPool);
-        Client pluginDelegate = mock(Client.class);
+        pluginDelegate = mock(Client.class);
         when(pluginDelegate.threadPool()).thenReturn(threadPool);
-        PluginClient pluginClient = TestHelpers.delegatingPluginClient(pluginDelegate);
-
-        DeleteAnomalyResultsTransportAction action = new DeleteAnomalyResultsTransportAction(
+        return new DeleteAnomalyResultsTransportAction(
             mock(TransportService.class),
             mock(ActionFilters.class),
             settings,
             clusterService,
             client,
-            pluginClient
+            TestHelpers.delegatingPluginClient(pluginDelegate)
         );
+    }
+
+    private ActionRequest sentDeleteByQuery() {
+        ArgumentCaptor<ActionRequest> sent = ArgumentCaptor.forClass(ActionRequest.class);
+        verify(pluginDelegate).execute(eq(DeleteByQueryAction.INSTANCE), sent.capture(), any());
+        return sent.getValue();
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testTheDeleteReachesOnlyTheDefaultAnomalyResultIndices() {
+        DeleteAnomalyResultsTransportAction action = newAction(new ThreadContext(Settings.EMPTY));
 
         DeleteByQueryRequest request = new DeleteByQueryRequest("opensearch-forecast-results*", ".opensearch-forecasters");
-        @SuppressWarnings("unchecked")
-        ActionListener<BulkByScrollResponse> listener = mock(ActionListener.class);
-        action.delete(request, listener);
+        action.delete(request, mock(ActionListener.class));
 
-        ArgumentCaptor<DeleteByQueryRequest> sent = ArgumentCaptor.forClass(DeleteByQueryRequest.class);
-        verify(pluginDelegate).execute(eq(DeleteByQueryAction.INSTANCE), sent.capture(), any());
-        assertEquals(List.of(ALL_AD_RESULTS_INDEX_PATTERN), List.of(sent.getValue().indices()));
+        assertEquals(List.of(ALL_AD_RESULTS_INDEX_PATTERN), List.of(((DeleteByQueryRequest) sentDeleteByQuery()).indices()));
+    }
+
+    /** With resource sharing, the delete by query request, not its search request, goes out with the accessible ids. */
+    @SuppressWarnings("unchecked")
+    public void testWithResourceSharingTheDeleteByQueryRequestIsSent() {
+        ResourceSharingClient resourceSharingClient = mock(ResourceSharingClient.class);
+        when(resourceSharingClient.isFeatureEnabledForType(AD_RESOURCE_TYPE)).thenReturn(true);
+        doAnswer(invocation -> {
+            ActionListener<Set<String>> accessible = invocation.getArgument(1);
+            accessible.onResponse(Set.of("detector-2"));
+            return null;
+        }).when(resourceSharingClient).getAccessibleResourceIds(eq(AD_RESOURCE_TYPE), any());
+        ResourceSharingClientAccessor.getInstance().setResourceSharingClient(resourceSharingClient);
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        threadContext.putTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT, "alice|odfe|anomaly_full_access");
+        DeleteAnomalyResultsTransportAction action = newAction(threadContext);
+
+        DeleteByQueryRequest request = new DeleteByQueryRequest(ALL_AD_RESULTS_INDEX_PATTERN)
+            .setQuery(QueryBuilders.termQuery("detector_id", "detector-1"));
+        action.delete(request, mock(ActionListener.class));
+
+        ActionRequest sent = sentDeleteByQuery();
+        assertTrue("the delete by query request is sent: " + sent, sent instanceof DeleteByQueryRequest);
+        QueryBuilder query = ((DeleteByQueryRequest) sent).getSearchRequest().source().query();
+        assertTrue("the query is a bool query: " + query, query instanceof BoolQueryBuilder);
+        List<QueryBuilder> filters = ((BoolQueryBuilder) query).filter();
+        assertTrue(
+            "a terms filter on detector_id holds the accessible ids: " + query,
+            filters
+                .stream()
+                .anyMatch(
+                    f -> f instanceof TermsQueryBuilder
+                        && "detector_id".equals(((TermsQueryBuilder) f).fieldName())
+                        && ((TermsQueryBuilder) f).values().equals(List.of("detector-2"))
+                )
+        );
     }
 }

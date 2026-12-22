@@ -26,11 +26,11 @@ jobs:
       matrix:
         # empty string = disabled, flag = enabled
         resource_sharing_flag: ["", "-Dresource_sharing.enabled=true"]
+        # The base legs run without the flag; the include below adds one leg with it
         system_index_permission_flag: [""]
-        include:
-          # Checks the plugin's system index grants when security requires system:admin/system_index
-          - resource_sharing_flag: ""
-            system_index_permission_flag: "-Dsystem_indices.permission.enabled=true"
+        # On pull requests only, one more leg runs the secure ITs with plugins.security.system_indices.permission.enabled,
+        # which needs the plugin's explicit system:admin/system_index grant for its multi get, multi search and scroll
+        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"resource_sharing_flag":"","system_index_permission_flag":"-Dsystem_indices.permission.enabled=true"}]') || fromJSON('[]') }}
 
     steps:
       - name: Run start commands

@@ -33,8 +33,6 @@ import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.ExceptionsHelper;
-import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.node.info.NodeInfo;
 import org.opensearch.action.admin.cluster.node.info.NodesInfoRequest;
@@ -54,6 +52,7 @@ import org.opensearch.timeseries.common.exception.TimeSeriesException;
 import org.opensearch.timeseries.constant.CommonName;
 import org.opensearch.timeseries.ml.SingleStreamModelIdMapper;
 import org.opensearch.timeseries.util.DiscoveryNodeFilterer;
+import org.opensearch.timeseries.util.ExceptionUtil;
 import org.opensearch.timeseries.util.PluginClient;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.ClusterAdminClient;
@@ -101,19 +100,13 @@ public class HashRing {
     // The ring is plugin state, so it reads node info as the plugin, not as the request that happens to trigger a rebuild
     private final PluginClient pluginClient;
     private final ADModelManager modelManager;
-    // Message of the security plugin before it has loaded its configuration
-    private static final String SECURITY_NOT_INITIALIZED = "Security not initialized";
 
     /**
      * Creates the version hash ring of the time series nodes.
      *
-     * @param nodeFilter selects the eligible data nodes
      * @param clock time source for the real time rebuild cooldown
-     * @param settings node settings
      * @param pluginClient reads node info as the plugin
-     * @param clusterService gives the local node
      * @param dataMigrator migrates data after the first build
-     * @param modelManager model manager of the anomaly detection plugin
      */
     public HashRing(
         DiscoveryNodeFilterer nodeFilter,
@@ -195,9 +188,12 @@ public class HashRing {
         if (nodeChangeEvents.isEmpty()) {
             return;
         }
-        buildCircles(
-            ActionListener.wrap(r -> { LOG.debug("build circles successfully"); }, e -> { LOG.error("Failed to build circles", e); })
-        );
+        buildCircles(ActionListener.wrap(r -> { LOG.debug("build circles successfully"); }, e -> {
+            // buildCircles already logged a node start failure once
+            if (!ExceptionUtil.isSecurityNotInitialized(e)) {
+                LOG.error("Failed to build circles", e);
+            }
+        }));
     }
 
     /**
@@ -326,7 +322,7 @@ public class HashRing {
             }, e -> {
                 buildHashRingSemaphore.release();
                 actionListener.onFailure(e);
-                if (isSecurityNotInitialized(e)) {
+                if (ExceptionUtil.isSecurityNotInitialized(e)) {
                     // Expected at node start; a later cluster change or request builds the ring
                     LOG.warn("Cannot get node info to build hash ring until security is initialized: {}", e.getMessage());
                 } else {
@@ -338,13 +334,6 @@ public class HashRing {
             buildHashRingSemaphore.release();
             actionListener.onFailure(e);
         }
-    }
-
-    private static boolean isSecurityNotInitialized(Exception e) {
-        Throwable cause = ExceptionsHelper.unwrapCause(e);
-        return cause instanceof OpenSearchSecurityException
-            && cause.getMessage() != null
-            && cause.getMessage().contains(SECURITY_NOT_INITIALIZED);
     }
 
     private void removeNodeFromCircles(String nodeId, Version version) {

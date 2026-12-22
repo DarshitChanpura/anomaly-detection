@@ -86,24 +86,14 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
 
     public void testAssignSubjectSetsTheSubjectOfThePluginsClient() {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
-        ThreadPool threadPool = mock(ThreadPool.class);
-        when(threadPool.getThreadContext()).thenReturn(threadContext);
-        Client client = mock(Client.class);
-        when(client.settings()).thenReturn(Settings.EMPTY);
-        when(client.threadPool()).thenReturn(threadPool);
+        Client client = mockClient(threadContext);
         AtomicReference<String> subjectSeenByAction = new AtomicReference<>();
         doAnswer(invocation -> {
             subjectSeenByAction.set(threadContext.getTransient("subject"));
             return null;
         }).when(client).execute(any(), any(), any());
 
-        PluginClient pluginClient = plugin
-            .createComponents(client, clusterService(), null, null, null, null, environment(), null, null, null, null)
-            .stream()
-            .filter(PluginClient.class::isInstance)
-            .map(PluginClient.class::cast)
-            .findFirst()
-            .orElseThrow();
+        PluginClient pluginClient = component(client, clusterService(), PluginClient.class);
         plugin.assignSubject(markingSubject(threadContext));
 
         pluginClient.execute(SearchAction.INSTANCE, new SearchRequest(), ActionListener.wrap(r -> {}, e -> {}));
@@ -116,11 +106,7 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
      */
     public void testHashRingReadsNodeInfoAsThePlugin() {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
-        ThreadPool threadPool = mock(ThreadPool.class);
-        when(threadPool.getThreadContext()).thenReturn(threadContext);
-        Client client = mock(Client.class);
-        when(client.settings()).thenReturn(Settings.EMPTY);
-        when(client.threadPool()).thenReturn(threadPool);
+        Client client = mockClient(threadContext);
         AtomicReference<String> subjectAtNodesInfo = new AtomicReference<>();
         AtomicReference<String> callerAtNodesInfo = new AtomicReference<>();
         Answer<Void> recordNodesInfo = invocation -> {
@@ -131,10 +117,7 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
         // Node info sent as the plugin arrives here
         doAnswer(recordNodesInfo).when(client).execute(eq(NodesInfoAction.INSTANCE), any(), any());
         // Node info sent on the node client arrives here
-        AdminClient adminClient = mock(AdminClient.class);
-        ClusterAdminClient clusterAdminClient = mock(ClusterAdminClient.class);
-        when(client.admin()).thenReturn(adminClient);
-        when(adminClient.cluster()).thenReturn(clusterAdminClient);
+        ClusterAdminClient clusterAdminClient = client.admin().cluster();
         doAnswer(recordNodesInfo).when(clusterAdminClient).nodesInfo(any(), any());
 
         DiscoveryNode localNode = new DiscoveryNode("local", buildNewFakeTransportAddress(), Version.CURRENT);
@@ -144,13 +127,7 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
             .when(clusterService)
             .state();
 
-        HashRing hashRing = plugin
-            .createComponents(client, clusterService, null, null, null, null, environment(), null, null, null, null)
-            .stream()
-            .filter(HashRing.class::isInstance)
-            .map(HashRing.class::cast)
-            .findFirst()
-            .orElseThrow();
+        HashRing hashRing = component(client, clusterService, HashRing.class);
         plugin.assignSubject(markingSubject(threadContext));
 
         // A user request, such as a profile read, can be the call that finds the ring missing a node
@@ -159,6 +136,30 @@ public class TimeSeriesPluginTests extends ADUnitTestCase {
 
         assertEquals("node info is read as the plugin", "time-series-plugin", subjectAtNodesInfo.get());
         assertNull("node info is not read as the caller", callerAtNodesInfo.get());
+    }
+
+    /** A node client mock on the given thread context, with admin and cluster admin clients. */
+    private static Client mockClient(ThreadContext threadContext) {
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
+        Client client = mock(Client.class);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        when(client.threadPool()).thenReturn(threadPool);
+        AdminClient adminClient = mock(AdminClient.class);
+        when(client.admin()).thenReturn(adminClient);
+        when(adminClient.cluster()).thenReturn(mock(ClusterAdminClient.class));
+        return client;
+    }
+
+    /** Creates the plugin components and returns the one of the given type. */
+    private <T> T component(Client client, ClusterService clusterService, Class<T> type) {
+        return plugin
+            .createComponents(client, clusterService, null, null, null, null, environment(), null, null, null, null)
+            .stream()
+            .filter(type::isInstance)
+            .map(type::cast)
+            .findFirst()
+            .orElseThrow();
     }
 
     /** A plugin subject that marks the thread context while it runs, so a test can see which identity ran an action. */

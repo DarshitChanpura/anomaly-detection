@@ -20,12 +20,13 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
@@ -41,18 +42,23 @@ import org.junit.Before;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.ad.AnomalyDetectorRestTestCase;
 import org.opensearch.ad.constant.ADCommonName;
+import org.opensearch.ad.model.ADTask;
+import org.opensearch.ad.model.ADTaskType;
 import org.opensearch.ad.model.AnomalyDetector;
 import org.opensearch.ad.model.AnomalyDetectorExecutionInput;
 import org.opensearch.ad.model.AnomalyResult;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.client.RestClient;
+import org.opensearch.common.CheckedSupplier;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.commons.rest.SecureRestClientBuilder;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.ToXContentObject;
+import org.opensearch.timeseries.TaskProfile;
 import org.opensearch.timeseries.TestHelpers;
+import org.opensearch.timeseries.model.ConfigState;
 import org.opensearch.timeseries.model.DateRange;
 import org.opensearch.timeseries.model.Job;
 import org.opensearch.timeseries.settings.TimeSeriesSettings;
@@ -1322,73 +1328,9 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
      * owns each entity, so with more than one node some of the entities are profiled on a node that did not receive the request.
      */
     public void testOwnerReadsEntityProfilesOfAHighCardinalityDetector() throws Exception {
-        String index = "secure-hc-entity-profile-" + System.nanoTime();
-        TestHelpers
-            .makeRequest(
-                client(),
-                "PUT",
-                "/" + index,
-                ImmutableMap.of(),
-                TestHelpers
-                    .toHttpEntity(
-                        "{\"mappings\":{\"properties\":{\"timestamp\":{\"type\":\"date\"},\"host\":{\"type\":\"keyword\"},\"value\":{\"type\":\"double\"}}}}"
-                    ),
-                null
-            );
         List<String> hosts = ImmutableList.of("host-a", "host-b", "host-c", "host-d", "host-e", "host-f");
-        Instant now = Instant.now().truncatedTo(ChronoUnit.MINUTES);
-        StringBuilder bulk = new StringBuilder();
-        for (int i = 0; i < 20; i++) {
-            for (String host : hosts) {
-                bulk.append("{\"index\":{}}\n");
-                bulk
-                    .append(
-                        String
-                            .format(
-                                Locale.ROOT,
-                                "{\"timestamp\":%d,\"host\":\"%s\",\"value\":%d}%n",
-                                now.minus(i, ChronoUnit.MINUTES).toEpochMilli(),
-                                host,
-                                i % 5
-                            )
-                    );
-            }
-        }
-        TestHelpers
-            .makeRequest(
-                client(),
-                "POST",
-                "/" + index + "/_bulk",
-                ImmutableMap.of("refresh", "true"),
-                TestHelpers.toHttpEntity(bulk.toString()),
-                null
-            );
-
-        String detectorJson = String
-            .format(
-                Locale.ROOT,
-                "{\"name\":\"hc-entity-profile-%d\",\"time_field\":\"timestamp\",\"indices\":[\"%s\"],"
-                    + "\"feature_attributes\":[{\"feature_name\":\"total\",\"feature_enabled\":true,"
-                    + "\"aggregation_query\":{\"total\":{\"sum\":{\"field\":\"value\"}}}}],"
-                    + "\"detection_interval\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}},"
-                    + "\"window_delay\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}},"
-                    + "\"category_field\":[\"host\"]}",
-                System.nanoTime(),
-                index
-            );
-        Response created = TestHelpers
-            .makeRequest(
-                aliceClient,
-                "POST",
-                TestHelpers.AD_BASE_DETECTORS_URI,
-                ImmutableMap.of(),
-                TestHelpers.toHttpEntity(detectorJson),
-                null
-            );
-        String detectorId = (String) entityAsMap(created).get("_id");
-        if (isResourceSharingFeatureEnabled()) {
-            waitForSharingVisibility(detectorId, aliceClient);
-        }
+        DetectorWithData detector = createDetectorWithData(aliceClient, "secure-hc-entity-profile", hosts, 20);
+        String detectorId = detector.detectorId();
         try {
             assertEquals(RestStatus.OK, TestHelpers.restStatus(startAnomalyDetector(detectorId, null, aliceClient)));
 
@@ -1410,7 +1352,7 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
         } finally {
             stopAnomalyDetector(detectorId, aliceClient, true);
             deleteAnomalyDetector(detectorId, aliceClient);
-            TestHelpers.makeRequest(client(), "DELETE", "/" + index, ImmutableMap.of(), (HttpEntity) null, null);
+            TestHelpers.makeRequest(client(), "DELETE", "/" + detector.index(), ImmutableMap.of(), (HttpEntity) null, null);
         }
     }
 
@@ -1420,7 +1362,7 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
      * not grant.
      */
     public void testReadOnlyUserReadsProfileOfHistoricalAndRealtimeRuns() throws Exception {
-        String detectorId = createSingleStreamDetectorWithData(aliceClient);
+        String detectorId = createDetectorWithData(aliceClient, "secure-single-stream", List.of(), DATA_MINUTES).detectorId();
         if (isResourceSharingFeatureEnabled()) {
             Response share = shareConfig(
                 aliceClient,
@@ -1433,22 +1375,21 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
 
         try {
             String taskId = startHistorical(detectorId);
-            assertBusy(() -> {
-                Map<String, Object> task = historicalTaskInProfile(detectorId, oceanClient);
-                assertEquals("the profile has the latest historical task: " + task, taskId, task.get("task_id"));
-                assertEquals("HISTORICAL_SINGLE_ENTITY", task.get("task_type"));
-                assertEquals(detectorId, task.get("detector_id"));
-            }, 30, TimeUnit.SECONDS);
+            waitForHistoricalToEnd(detectorId, taskId);
+            ADTask task = historicalTaskInProfile(detectorId, oceanClient);
+            assertEquals("the profile has the latest historical task", taskId, task.getTaskId());
+            assertEquals(ADTaskType.HISTORICAL_SINGLE_ENTITY.name(), task.getTaskType());
+            assertEquals(detectorId, task.getConfigId());
 
-            Response realtime = startAnomalyDetector(detectorId, null, aliceClient);
-            assertEquals(RestStatus.OK, TestHelpers.restStatus(realtime));
-            assertBusy(() -> {
-                Response profile = getDetectorProfile(detectorId, true, "", oceanClient);
-                assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
-                Map<String, Object> body = entityAsMap(profile);
-                assertTrue("the real time job runs: " + body, Set.of("INIT", "RUNNING").contains(body.get("state")));
-                assertNotNull("the profile still has the historical task: " + body, body.get("ad_task"));
-            }, 60, TimeUnit.SECONDS);
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(startAnomalyDetector(detectorId, null, aliceClient)));
+            Set<String> running = Set.of(ConfigState.INIT.name(), ConfigState.RUNNING.name());
+            Map<String, Object> body = pollUntil(
+                () -> profileBody(detectorId, oceanClient),
+                profile -> running.contains(profile.get("state")),
+                60,
+                "the real time job to start"
+            );
+            assertNotNull("the profile still has the historical task: " + body, body.get("ad_task"));
         } finally {
             stopIfRunning(detectorId, true);
             stopIfRunning(detectorId, false);
@@ -1456,58 +1397,92 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
     }
 
     /**
-     * The owner starts a second historical run after the first ends, reads the detector with its tasks, deletes its results,
-     * and deletes it. The deletes remove the result and task documents of the detector by query.
+     * The owner starts a second historical run after the first ends, reads the detector with its tasks, and deletes it. The
+     * delete removes the task and result documents of the detector by query.
      */
-    @SuppressWarnings("unchecked")
     public void testOwnerRerunsHistoricalAndDeletesDetectorWithTasks() throws Exception {
-        String detectorId = createSingleStreamDetectorWithData(aliceClient);
+        String detectorId = createDetectorWithData(aliceClient, "secure-rerun", List.of(), DATA_MINUTES).detectorId();
 
         String firstTaskId = startHistorical(detectorId);
         waitForHistoricalToEnd(detectorId, firstTaskId);
         String secondTaskId = startHistorical(detectorId);
         assertNotEquals(firstTaskId, secondTaskId);
-        waitForHistoricalToEnd(detectorId, secondTaskId);
+        assertEquals("the latest historical task is returned", secondTaskId, waitForHistoricalToEnd(detectorId, secondTaskId).getTaskId());
 
-        Response withTasks = TestHelpers
-            .makeRequest(aliceClient, "GET", TestHelpers.AD_BASE_DETECTORS_URI + "/" + detectorId + "?task=true", null, "", null);
-        assertEquals(RestStatus.OK, TestHelpers.restStatus(withTasks));
-        Map<String, Object> historicalTask = (Map<String, Object>) entityAsMap(withTasks).get("historical_analysis_task");
-        assertNotNull("the latest historical task is returned", historicalTask);
-        assertEquals(secondTaskId, historicalTask.get("task_id"));
-
-        // The delete results API deletes by query, as the plugin, on the default result indices. Its request names those
-        // system indices, so with the system index permission on, the caller also needs system:admin/system_index.
-        if (!isSystemIndexPermissionEnabled()) {
-            Response deleteResults = TestHelpers
-                .makeRequest(
-                    aliceClient,
-                    "DELETE",
-                    TestHelpers.AD_BASE_RESULT_URI,
-                    ImmutableMap.of(),
-                    TestHelpers.toHttpEntity("{\"query\":{\"term\":{\"detector_id\":\"" + detectorId + "\"}}}"),
-                    null
-                );
-            assertEquals(RestStatus.OK, TestHelpers.restStatus(deleteResults));
-        }
-
-        // The task delete by query fails if it runs while the ended run still writes its task document, so it is retried
-        assertBusy(() -> {
+        // The task delete by query fails if it runs while the ended run still writes its task document, so only that is retried
+        RestStatus deleted = pollUntil(() -> {
             try {
-                assertEquals(RestStatus.OK, TestHelpers.restStatus(deleteAnomalyDetector(detectorId, aliceClient)));
+                return TestHelpers.restStatus(deleteAnomalyDetector(detectorId, aliceClient));
             } catch (ResponseException e) {
-                assertTrue("only the task delete is retried: " + e.getMessage(), e.getMessage().contains("Failed to delete all tasks"));
-                throw new AssertionError("the task delete failed, retrying", e);
+                if (!e.getMessage().contains("Failed to delete all tasks")) {
+                    throw e;
+                }
+                return null;
             }
-        }, 30, TimeUnit.SECONDS);
+        }, status -> status != null, 30, "the detector delete");
+        assertEquals(RestStatus.OK, deleted);
         ResponseException missing = expectThrows(ResponseException.class, () -> getConfig(detectorId, aliceClient));
         RestStatus expected = isResourceSharingFeatureEnabled() ? RestStatus.FORBIDDEN : RestStatus.NOT_FOUND;
         assertEquals(expected.getStatus(), missing.getResponse().getStatusLine().getStatusCode());
     }
 
-    /** Creates a single stream detector, owned by the given user, on a new index with 300 minutes of data. */
-    private String createSingleStreamDetectorWithData(RestClient owner) throws IOException {
-        String index = "secure-single-stream-" + System.nanoTime();
+    /**
+     * The owner deletes the results of a detector. The delete runs by query, as the plugin, on the default result indices,
+     * and deletes exactly the results that a result search with the same query admits.
+     */
+    @SuppressWarnings("unchecked")
+    public void testOwnerDeletesResultsOfADetector() throws Exception {
+        // The request names the result system indices, so the caller would also need system:admin/system_index
+        assumeUserRequestsOnSystemIndicesAllowed();
+        String detectorId = createDetectorWithData(aliceClient, "secure-delete-results", List.of(), DATA_MINUTES).detectorId();
+        try {
+            waitForHistoricalToEnd(detectorId, startHistorical(detectorId));
+            String query = "{\"query\":{\"term\":{\"detector_id\":\"" + detectorId + "\"}}}";
+            // Results become searchable after the next refresh, so wait until the count is there and stable
+            int[] last = { -1 };
+            int admitted = pollUntil(() -> countResults(query), count -> {
+                boolean stable = count > 0 && count == last[0];
+                last[0] = count;
+                return stable;
+            }, 30, "the results of the historical run");
+
+            Response delete = TestHelpers
+                .makeRequest(
+                    aliceClient,
+                    "DELETE",
+                    TestHelpers.AD_BASE_RESULT_URI,
+                    ImmutableMap.of(),
+                    TestHelpers.toHttpEntity(query),
+                    null
+                );
+            assertEquals(RestStatus.OK, TestHelpers.restStatus(delete));
+            assertEquals("the delete removes the results the query admits", admitted, entityAsMap(delete).get("deleted"));
+        } finally {
+            deleteAnomalyDetector(detectorId, aliceClient);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private int countResults(String query) throws IOException {
+        Response search = TestHelpers
+            .makeRequest(aliceClient, "POST", TestHelpers.AD_BASE_RESULT_URI + "/_search", ImmutableMap.of(), query, null);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(search));
+        Map<String, Object> hits = (Map<String, Object>) entityAsMap(search).get("hits");
+        return (Integer) ((Map<String, Object>) hits.get("total")).get("value");
+    }
+
+    private static final int DATA_MINUTES = 300;
+
+    private record DetectorWithData(String detectorId, String index) {
+    }
+
+    /**
+     * Creates a detector owned by the given user on a new index with one document a minute for the given minutes.
+     *
+     * @param hosts category values, one document per host and minute; empty for a single stream detector
+     */
+    private DetectorWithData createDetectorWithData(RestClient owner, String prefix, List<String> hosts, int minutes) throws IOException {
+        String index = prefix + "-" + System.nanoTime();
         TestHelpers
             .makeRequest(
                 client(),
@@ -1515,17 +1490,30 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
                 "/" + index,
                 ImmutableMap.of(),
                 TestHelpers
-                    .toHttpEntity("{\"mappings\":{\"properties\":{\"timestamp\":{\"type\":\"date\"},\"value\":{\"type\":\"double\"}}}}"),
+                    .toHttpEntity(
+                        "{\"mappings\":{\"properties\":{\"timestamp\":{\"type\":\"date\"},\"host\":{\"type\":\"keyword\"},\"value\":{\"type\":\"double\"}}}}"
+                    ),
                 null
             );
         Instant now = Instant.now().truncatedTo(ChronoUnit.MINUTES);
+        List<String> streams = hosts.isEmpty() ? Collections.singletonList(null) : hosts;
         StringBuilder bulk = new StringBuilder();
-        for (int i = 0; i < 300; i++) {
-            bulk.append("{\"index\":{}}\n");
-            bulk
-                .append(
-                    String.format(Locale.ROOT, "{\"timestamp\":%d,\"value\":%d}%n", now.minus(i, ChronoUnit.MINUTES).toEpochMilli(), i % 7)
-                );
+        for (int i = 0; i < minutes; i++) {
+            for (String host : streams) {
+                String hostField = host == null ? "" : String.format(Locale.ROOT, ",\"host\":\"%s\"", host);
+                bulk.append("{\"index\":{}}\n");
+                bulk
+                    .append(
+                        String
+                            .format(
+                                Locale.ROOT,
+                                "{\"timestamp\":%d%s,\"value\":%d}%n",
+                                now.minus(i, ChronoUnit.MINUTES).toEpochMilli(),
+                                hostField,
+                                i % 5
+                            )
+                    );
+            }
         }
         TestHelpers
             .makeRequest(
@@ -1536,16 +1524,19 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
                 TestHelpers.toHttpEntity(bulk.toString()),
                 null
             );
+        String categoryField = hosts.isEmpty() ? "" : ",\"category_field\":[\"host\"]";
         String detectorJson = String
             .format(
                 Locale.ROOT,
-                "{\"name\":\"single-stream-%d\",\"time_field\":\"timestamp\",\"indices\":[\"%s\"],"
+                "{\"name\":\"%s-%d\",\"time_field\":\"timestamp\",\"indices\":[\"%s\"],"
                     + "\"feature_attributes\":[{\"feature_name\":\"total\",\"feature_enabled\":true,"
                     + "\"aggregation_query\":{\"total\":{\"sum\":{\"field\":\"value\"}}}}],"
                     + "\"detection_interval\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}},"
-                    + "\"window_delay\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}}}",
+                    + "\"window_delay\":{\"period\":{\"interval\":1,\"unit\":\"Minutes\"}}%s}",
+                prefix,
                 System.nanoTime(),
-                index
+                index,
+                categoryField
             );
         Response created = TestHelpers
             .makeRequest(owner, "POST", TestHelpers.AD_BASE_DETECTORS_URI, ImmutableMap.of(), TestHelpers.toHttpEntity(detectorJson), null);
@@ -1553,37 +1544,57 @@ public class SecureADRestIT extends AnomalyDetectorRestTestCase {
         if (isResourceSharingFeatureEnabled()) {
             waitForSharingVisibility(detectorId, owner);
         }
-        return detectorId;
+        return new DetectorWithData(detectorId, index);
     }
 
-    /** Starts a historical run over the last day as the owner and returns its task id. */
+    /** Starts a historical run over the data range as the owner and returns its task id. */
     private String startHistorical(String detectorId) throws IOException {
         Instant now = Instant.now();
-        Response response = startAnomalyDetector(detectorId, new DateRange(now.minus(1, ChronoUnit.DAYS), now), aliceClient);
+        DateRange range = new DateRange(now.minus(DATA_MINUTES, ChronoUnit.MINUTES), now);
+        Response response = startAnomalyDetector(detectorId, range, aliceClient);
         assertEquals(RestStatus.OK, TestHelpers.restStatus(response));
         String taskId = (String) entityAsMap(response).get("_id");
         assertNotNull("the start returns the task id", taskId);
         return taskId;
     }
 
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> historicalTaskInProfile(String detectorId, RestClient client) throws IOException {
+    private Map<String, Object> profileBody(String detectorId, RestClient client) throws IOException {
         Response profile = getDetectorProfile(detectorId, true, "", client);
         assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
-        Map<String, Object> body = entityAsMap(profile);
-        Map<String, Object> adTask = (Map<String, Object>) body.get("ad_task");
-        assertNotNull("the profile has a task: " + body, adTask);
-        Map<String, Object> task = (Map<String, Object>) adTask.get("ad_task");
-        assertNotNull("the task profile has the task: " + adTask, task);
-        return task;
+        return entityAsMap(profile);
     }
 
-    private void waitForHistoricalToEnd(String detectorId, String taskId) throws Exception {
-        assertBusy(() -> {
-            Map<String, Object> task = historicalTaskInProfile(detectorId, aliceClient);
-            assertEquals(taskId, task.get("task_id"));
-            assertTrue("the historical run ended: " + task, Set.of("FINISHED", "FAILED", "STOPPED").contains(task.get("state")));
-        }, 120, TimeUnit.SECONDS);
+    private ADTask historicalTaskInProfile(String detectorId, RestClient client) throws Exception {
+        Response profile = getDetectorProfile(detectorId, true, "", client);
+        assertEquals(RestStatus.OK, TestHelpers.restStatus(profile));
+        TaskProfile<ADTask> taskProfile = ADRestTestUtils.parseADTaskProfile(profile);
+        assertNotNull("the profile has the historical task", taskProfile);
+        return taskProfile.getTask();
+    }
+
+    /** Waits, through the get detector API with its tasks, until the given historical task has ended. */
+    private ADTask waitForHistoricalToEnd(String detectorId, String taskId) throws Exception {
+        BasicHeader json = new BasicHeader(HttpHeaders.CONTENT_TYPE, "application/json");
+        return pollUntil(
+            () -> (ADTask) getConfig(detectorId, json, false, true, aliceClient)[2],
+            task -> task != null && taskId.equals(task.getTaskId()) && TestHelpers.HISTORICAL_ANALYSIS_DONE_STATS.contains(task.getState()),
+            120,
+            "historical task " + taskId + " to end"
+        );
+    }
+
+    /** Reads once a second until the value is done, and fails after the given seconds. */
+    private static <T> T pollUntil(CheckedSupplier<T, Exception> read, Predicate<T> done, int seconds, String what) throws Exception {
+        T last = null;
+        for (int second = 0; second < seconds; second++) {
+            last = read.get();
+            if (done.test(last)) {
+                return last;
+            }
+            Thread.sleep(1000);
+        }
+        fail("waited " + seconds + " s for " + what + ", last read: " + last);
+        return last;
     }
 
     // Cleanup only: a stop answers 400 when the run has already ended

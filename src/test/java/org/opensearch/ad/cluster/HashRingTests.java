@@ -24,6 +24,7 @@ import static org.opensearch.ad.settings.AnomalyDetectorSettings.AD_COOLDOWN_MIN
 import java.net.UnknownHostException;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -31,6 +32,9 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
 import org.junit.Before;
 import org.opensearch.Build;
 import org.opensearch.OpenSearchSecurityException;
@@ -52,6 +56,7 @@ import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.ConfigConstants;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.plugins.PluginInfo;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.timeseries.TestHelpers;
 import org.opensearch.timeseries.cluster.ADDataMigrator;
@@ -123,17 +128,7 @@ public class HashRingTests extends ADUnitTestCase {
             return res;
         }).when(modelManager).getAllModelIds();
 
-        hashRing = spy(
-            new HashRing(
-                nodeFilter,
-                clock,
-                settings,
-                TestHelpers.delegatingPluginClient(client),
-                clusterService,
-                dataMigrator,
-                modelManager
-            )
-        );
+        hashRing = spy(newRing());
     }
 
     public void testGetOwningNodeWithEmptyResult() throws UnknownHostException {
@@ -272,15 +267,7 @@ public class HashRingTests extends ADUnitTestCase {
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.getThreadContext()).thenReturn(threadContext);
         when(client.threadPool()).thenReturn(threadPool);
-        HashRing ring = new HashRing(
-            nodeFilter,
-            clock,
-            settings,
-            TestHelpers.delegatingPluginClient(client),
-            clusterService,
-            dataMigrator,
-            modelManager
-        );
+        HashRing ring = newRing();
         doReturn(localNode).when(clusterService).localNode();
         doReturn(new DiscoveryNode[] { localNode }).when(nodeFilter).getEligibleDataNodes();
         doReturn(new DiscoveryNode[] { localNode }).when(nodeFilter).getAllNodes();
@@ -304,6 +291,50 @@ public class HashRingTests extends ADUnitTestCase {
         assertNull("node info is not read as the caller", userAtNodesInfo.get());
         assertArrayEquals(new DiscoveryNode[] { localNode }, nodes.get());
         assertEquals("the consumer runs in the caller's context", caller, userInConsumer.get());
+    }
+
+    private HashRing newRing() {
+        return new HashRing(
+            nodeFilter,
+            clock,
+            settings,
+            TestHelpers.delegatingPluginClient(client),
+            clusterService,
+            dataMigrator,
+            modelManager
+        );
+    }
+
+    /** At node start the refused node info is logged once, as a warning without a stack trace, and not as an error. */
+    public void testSecurityNotInitializedIsLoggedOnceAsAWarning() throws Exception {
+        setupNodeDelta();
+        doAnswer(invocation -> {
+            ActionListener<NodesInfoResponse> listener = invocation.getArgument(1);
+            listener.onFailure(new OpenSearchSecurityException("OpenSearch Security not initialized."));
+            return null;
+        }).when(clusterAdminClient).nodesInfo(any(), any());
+
+        List<LogEvent> events = Collections.synchronizedList(new ArrayList<>());
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(HashRing.class))) {
+            appender.addExpectation(new MockLogAppender.LoggingExpectation() {
+                @Override
+                public void match(LogEvent event) {
+                    events.add(event.toImmutable());
+                }
+
+                @Override
+                public void assertMatched() {}
+            });
+            // The real time rebuild is a caller that also gets the failure
+            hashRing.addNodeChangeEvent();
+            hashRing.buildCirclesForRealtime();
+        }
+
+        List<LogEvent> warnings = events.stream().filter(e -> e.getLevel() == Level.WARN).toList();
+        assertEquals("one warning: " + warnings, 1, warnings.size());
+        assertNull("the warning has no stack trace", warnings.get(0).getThrown());
+        assertTrue(warnings.get(0).getMessage().getFormattedMessage().contains("until security is initialized"));
+        assertTrue("no error is logged: " + events, events.stream().noneMatch(e -> e.getLevel() == Level.ERROR));
     }
 
     private NodesInfoResponse nodesInfoResponse(DiscoveryNode... nodes) {
@@ -336,12 +367,7 @@ public class HashRingTests extends ADUnitTestCase {
     private void setupClusterAdminClient(DiscoveryNode... nodes) {
         doAnswer(invocation -> {
             ActionListener<NodesInfoResponse> listener = invocation.getArgument(1);
-            List<NodeInfo> nodeInfos = new ArrayList<>();
-            for (DiscoveryNode node : nodes) {
-                nodeInfos.add(createNodeInfo(node, "2.1.0.0"));
-            }
-            NodesInfoResponse nodesInfoResponse = new NodesInfoResponse(ClusterName.DEFAULT, nodeInfos, ImmutableList.of());
-            listener.onResponse(nodesInfoResponse);
+            listener.onResponse(nodesInfoResponse(nodes));
             return null;
         }).when(clusterAdminClient).nodesInfo(any(), any());
     }

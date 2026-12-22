@@ -18,6 +18,7 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.core.util.Throwables;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.NoShardAvailableActionException;
 import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.index.IndexResponse;
@@ -32,6 +33,8 @@ import org.opensearch.timeseries.common.exception.LimitExceededException;
 import org.opensearch.timeseries.common.exception.TimeSeriesException;
 
 public class ExceptionUtil {
+    // Message of the security plugin before it has loaded its configuration
+    private static final String SECURITY_NOT_INITIALIZED = "Security not initialized";
     // a positive cache of retriable error rest status
     private static final EnumSet<RestStatus> RETRYABLE_STATUS = EnumSet
         .of(RestStatus.REQUEST_TIMEOUT, RestStatus.CONFLICT, RestStatus.INTERNAL_SERVER_ERROR);
@@ -153,6 +156,19 @@ public class ExceptionUtil {
         return ActionListener.wrap(r -> { original.onFailure(exceptionToReturn); }, e -> {
             original.onFailure(selectHigherPriorityException(exceptionToReturn, e));
         });
+    }
+
+    /**
+     * Whether the failure is the security plugin refusing requests because it has not loaded its configuration yet.
+     *
+     * @param e the failure
+     * @return true if the cause is that security is not initialized, which is expected while a node starts
+     */
+    public static boolean isSecurityNotInitialized(Throwable e) {
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        return cause instanceof OpenSearchSecurityException
+            && cause.getMessage() != null
+            && cause.getMessage().contains(SECURITY_NOT_INITIALIZED);
     }
 
     /**

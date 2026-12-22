@@ -99,28 +99,32 @@ public abstract class ODFERestTestCase extends OpenSearchRestTestCase {
     private static final Queue<PoolingAsyncClientConnectionManager> HTTPS_CONNECTION_MANAGERS = new ConcurrentLinkedQueue<>();
 
     protected boolean isHttps() {
-        return Optional.ofNullable(System.getProperty("https")).map("true"::equalsIgnoreCase).orElse(false);
+        return flag("https");
     }
 
     protected boolean isResourceSharingFeatureEnabled() {
-        return Optional.ofNullable(System.getProperty("resource_sharing.enabled")).map("true"::equalsIgnoreCase).orElse(false);
+        return flag("resource_sharing.enabled");
     }
 
-    /**
-     * Whether the test cluster runs with plugins.security.system_indices.permission.enabled.
-     *
-     * @return true if the build started the cluster with -Dsystem_indices.permission.enabled=true
-     */
+    /** Returns whether the test cluster runs with plugins.security.system_indices.permission.enabled. */
     protected boolean isSystemIndexPermissionEnabled() {
-        return Optional.ofNullable(System.getProperty("system_indices.permission.enabled")).map("true"::equalsIgnoreCase).orElse(false);
+        return flag("system_indices.permission.enabled");
+    }
+
+    private static boolean flag(String name) {
+        return Boolean.parseBoolean(System.getProperty(name));
     }
 
     /**
-     * Skips a test that sends a user request to a system index. With plugins.security.system_indices.permission.enabled,
-     * such a request also needs system:admin/system_index, which the test roles do not grant.
+     * Skips a test whose user request names a system index, such as a call to the detector or forecaster search API. With
+     * plugins.security.system_indices.permission.enabled, security refuses that request itself unless the user has
+     * system:admin/system_index, which the test roles do not grant.
      */
     protected void assumeUserRequestsOnSystemIndicesAllowed() {
-        assumeFalse("the test user has no system:admin/system_index", isSystemIndexPermissionEnabled());
+        assumeFalse(
+            "with the system index permission on, the user request that names a system index needs system:admin/system_index",
+            isSystemIndexPermissionEnabled()
+        );
     }
 
     @Override

@@ -22,6 +22,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.gateway.GatewayService;
+import org.opensearch.timeseries.util.ExceptionUtil;
 
 public class ClusterEventListener implements ClusterStateListener {
     private static final Logger LOG = LogManager.getLogger(ClusterEventListener.class);
@@ -58,11 +59,12 @@ public class ClusterEventListener implements ClusterStateListener {
             // Init version hash ring as early as possible. Some test case may fail as AD
             // version hash ring not initialized when test run.
             if (!hashRing.isHashRingInited()) {
-                hashRing
-                    .buildCircles(
-                        ActionListener
-                            .wrap(r -> LOG.info("Init version hash ring successfully"), e -> LOG.error("Failed to init version hash ring"))
-                    );
+                hashRing.buildCircles(ActionListener.wrap(r -> LOG.info("Init version hash ring successfully"), e -> {
+                    // HashRing already logged a node start failure once
+                    if (!ExceptionUtil.isSecurityNotInitialized(e)) {
+                        LOG.error("Failed to init version hash ring");
+                    }
+                }));
             }
             Delta delta = event.nodesDelta();
 
@@ -71,7 +73,11 @@ public class ClusterEventListener implements ClusterStateListener {
                 hashRing.addNodeChangeEvent();
                 hashRing.buildCircles(delta, ActionListener.runAfter(ActionListener.wrap(hasRingBuildDone -> {
                     LOG.info("Hash ring build result: {}", hasRingBuildDone);
-                }, e -> { LOG.error("Failed updating version hash ring", e); }), () -> inProgress.release()));
+                }, e -> {
+                    if (!ExceptionUtil.isSecurityNotInitialized(e)) {
+                        LOG.error("Failed updating version hash ring", e);
+                    }
+                }), () -> inProgress.release()));
             } else {
                 inProgress.release();
             }

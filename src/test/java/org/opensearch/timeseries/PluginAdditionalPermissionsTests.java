@@ -9,6 +9,8 @@ import java.io.InputStream;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentHelper;
@@ -59,6 +61,14 @@ public class PluginAdditionalPermissionsTests extends OpenSearchTestCase {
                     actions.contains("system:admin/system_index")
                 );
             }
+            // The grant covers the registered system indices and nothing else
+            Set<String> granted = indexPermissions
+                .stream()
+                .filter(grant -> ((List<String>) grant.get("allowed_actions")).contains("system:admin/system_index"))
+                .flatMap(grant -> ((List<String>) grant.get("index_patterns")).stream())
+                .collect(Collectors.toSet());
+            Set<String> registered = descriptors.stream().map(SystemIndexDescriptor::getIndexPattern).collect(Collectors.toSet());
+            assertEquals(registered, granted);
         }
     }
 

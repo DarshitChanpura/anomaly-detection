@@ -14,7 +14,6 @@ import static org.mockito.Mockito.when;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.opensearch.action.search.SearchRequest;
@@ -52,10 +51,9 @@ public class SecurityClientUtilTests extends OpenSearchTestCase {
         NodeStateManager nodeStateManager = mock(NodeStateManager.class);
         AtomicReference<String> userAtConfigRead = new AtomicReference<>("not read");
         AtomicReference<String> rolesAtConfigRead = new AtomicReference<>("not read");
-        AtomicBoolean configRead = new AtomicBoolean();
         doAnswer(invocation -> {
             // Only the first read counts, so a second read in a cleared context cannot hide a read as the caller
-            if (configRead.compareAndSet(false, true)) {
+            if ("not read".equals(rolesAtConfigRead.get())) {
                 userAtConfigRead.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_USER_INFO_THREAD_CONTEXT));
                 rolesAtConfigRead.set(threadContext.getTransient(ConfigConstants.OPENSEARCH_SECURITY_INJECTED_ROLES));
             }
